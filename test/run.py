@@ -25,6 +25,9 @@ NULL = os.devnull
 
 OUT = BIN = STD = WORK = None
 RELEASE = False
+APIS = ('gl', 'vk', 'dx')
+# The APIs given with --api, or none to run on every API available.
+SELECTED_APIS = []
 FUZZ_SECONDS = 60
 TESTS = {'test': [], 'gpu': [], 'gpu-vk': [], 'gpu-gl': [], 'gpu-dx': [], 'fuzz': []}
 # Commands run by the running test, each seconds and arguments.
@@ -2517,14 +2520,22 @@ def depth():
 		'--lsp=%s' % tool('bto-lsp')])
 
 
-# Running on the GPU. Values read back by each API are compared by bento-test.
+# Running on the GPU. Values read back by each API are compared by bento-test. With --api, only the
+# APIs it names are run, and a test with none of them is reported as not run.
+
+def on_gpu(mode, args, *rest):
+	named = [arg for arg in args if arg in APIS]
+	apis = [api for api in named or APIS if api in SELECTED_APIS] if SELECTED_APIS else named
+	if apis or not SELECTED_APIS:
+		bento_test(mode, *apis, *args[len(named):], *rest)
+
 
 def compute(case, *args, expect):
-	bento_test('--compute', *args, source(case), '--expect', *[str(value) for value in expect])
+	on_gpu('--compute', args, source(case), '--expect', *[str(value) for value in expect])
 
 
 def graphics(case, *args):
-	bento_test('--graphics', *args, source(case))
+	on_gpu('--graphics', args, source(case))
 
 
 def repeat(text, times):
@@ -3075,11 +3086,13 @@ def run_part(depth, name, fn):
 	except Failed as error:
 		return depth, name, False, milliseconds(start), tool_times(COMMANDS[first:]), str(error)
 	took, tools = reported or (milliseconds(start), tool_times(COMMANDS[first:]))
-	return depth, name, True, took, tools, None
+	ran = not SELECTED_APIS or len(COMMANDS) > first
+	return depth, name, True if ran else None, took, tools, None
 
 
 def line(depth, name, width, passed, took, tools):
 	status = colored('32', 'OK ') if passed else colored('31', 'ERR')
+	status = 'not run' if passed is None else status
 	text = '%s%-*s %s (%4d ms)' % ('  ' * depth, width, name + ':', status, took)
 	shown = [colored('1;97', '%s (%d ms)' % (tool, ms)) if ours else '%s (%d ms)' % (tool, ms)
 		for tool, ours, ms in tools]
@@ -3101,13 +3114,15 @@ def report(tested, widths, spaced):
 
 
 def main():
-	global OUT, BIN, STD, WORK, FUZZ_SECONDS, RELEASE
+	global OUT, BIN, STD, WORK, FUZZ_SECONDS, RELEASE, SELECTED_APIS
 	parser = argparse.ArgumentParser(description='Run the tests of a group.')
 	parser.add_argument('group', choices=TESTS)
 	parser.add_argument('names', nargs='*', help='tests to run, as names or patterns')
 	parser.add_argument('--out', help='the build directory, .build/debug without')
 	parser.add_argument('--release', action='store_true', help='use .build/release')
 	parser.add_argument('--keep-going', '-k', action='store_true', help='run on after a failure')
+	parser.add_argument('--api', nargs='+', choices=APIS, default=[],
+		help='APIs to run the tests of a gpu group on')
 	parser.add_argument('--fuzz-seconds', type=int, default=FUZZ_SECONDS)
 	args = parser.parse_args()
 	os.chdir(HERE)
@@ -3119,6 +3134,7 @@ def main():
 	WORK.mkdir(parents=True, exist_ok=True)
 	FUZZ_SECONDS = args.fuzz_seconds
 	RELEASE = args.release
+	SELECTED_APIS = args.api
 	tests = TESTS[args.group]
 	if args.names:
 		tests = [(name, fn) for name, fn in tests
@@ -3150,8 +3166,8 @@ def main():
 						break
 				ok = all(row[2] for row in rows)
 				tested = [(0, name, ok, milliseconds(start), [], None)] + rows
-			passed += tested[0][2]
-			failed += not tested[0][2]
+			passed += tested[0][2] is True
+			failed += tested[0][2] is False
 			progress('')
 			spaced = report(tested, widths, spaced)
 			if failed and not args.keep_going:
