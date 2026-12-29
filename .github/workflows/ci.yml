@@ -25,19 +25,14 @@ jobs:
       - run: python3 tools/format.py --check
 
   # Checks SPIR-V with spirv-val, GLSL with glslangValidator, DXIL with dxv, and AIR with LLVM, then
-  # runs shaders in OpenGL, Vulkan, and Direct3D 12 on Mesa's CPU drivers. Direct3D 12 is vkd3d-proton.
+  # runs shaders in OpenGL and Vulkan on Mesa's CPU drivers.
   linux:
     name: Linux
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
       VULKAN_SDK_VERSION: 1.4.370.0
-      VKD3D_PROTON_VERSION: '3.2'
       SDL_VIDEO_DRIVER: offscreen
-      # Lavapipe lacks optional features, such as sparse textures, for which vkd3d-proton reports less
-      # than feature level 12_0 and Shader Model 6.9. Tests that need a missing feature fail.
-      VKD3D_FEATURE_LEVEL: '12_0'
-      VKD3D_SHADER_MODEL: '6_9'
     steps:
       - uses: actions/checkout@v7
       - name: Install packages
@@ -68,39 +63,19 @@ jobs:
         run: |
           echo "$HOME/vulkan-sdk/bin" >> "$GITHUB_PATH"
           echo "CFLAGS=-isystem $HOME/vulkan-sdk/include" >> "$GITHUB_ENV"
-      # vkd3d-proton is Direct3D 12 on Vulkan. Its releases only have builds for Windows.
-      - name: Restore vkd3d-proton
-        id: vkd3d
-        uses: actions/cache@v6
-        with:
-          path: .vkd3d-proton/install
-          key: vkd3d-proton-${{ env.VKD3D_PROTON_VERSION }}
-      - name: Build vkd3d-proton
-        if: steps.vkd3d.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get install -y -qq --no-install-recommends meson ninja-build mingw-w64-tools
-          sudo ln -s x86_64-w64-mingw32-widl /usr/bin/widl
-          git clone -q --depth 1 --branch "v$VKD3D_PROTON_VERSION" --recurse-submodules \
-            --shallow-submodules https://github.com/HansKristian-Work/vkd3d-proton "$RUNNER_TEMP/vkd3d"
-          meson setup "$RUNNER_TEMP/vkd3d/build" "$RUNNER_TEMP/vkd3d" --buildtype release \
-            --prefix "$PWD/.vkd3d-proton/install" --libdir lib
-          ninja -C "$RUNNER_TEMP/vkd3d/build" install
       # Tests whose tool is missing pass without checking anything.
       - name: Check that every validator is installed
         run: which spirv-val spirv-dis glslangValidator dxv dxc llvm-dis llvm-as
       - run: make -j"$(nproc)"
       - run: make -C test -j"$(nproc)"
       - run: python3 test/run.py --keep-going test
-      # The GPU APIs run on Mesa's CPU drivers: Vulkan on Lavapipe, OpenGL on llvmpipe, and Direct3D 12
-      # on Lavapipe through vkd3d-proton.
+      # Vulkan runs on Lavapipe and OpenGL on llvmpipe, Mesa's CPU drivers. Direct3D 12 runs on Windows.
       # A failed step skips the ones after it, unless they say to run anyway.
-      - run: python3 test/run.py --keep-going gpu
+      - run: python3 test/run.py --keep-going gpu --api gl vk
         if: ${{ !cancelled() }}
       - run: python3 test/run.py --keep-going gpu-vk
         if: ${{ !cancelled() }}
       - run: python3 test/run.py --keep-going gpu-gl
-        if: ${{ !cancelled() }}
-      - run: python3 test/run.py --keep-going gpu-dx
         if: ${{ !cancelled() }}
 
   # Checks AIR with Apple's disassembler and its compiler for Apple GPUs, besides SPIR-V, GLSL, and
@@ -182,7 +157,7 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o sdl.zip \
             "https://github.com/libsdl-org/SDL/releases/download/release-$SDL_VERSION/SDL3-devel-$SDL_VERSION-VC.zip"
-          unzip -q sdl.zip
+          7z x sdl.zip > sdl.log
           mv "SDL3-$SDL_VERSION" sdl
           cygpath -w "$PWD/sdl/lib/x64" >> "$GITHUB_PATH"
       # The Direct3D 12 tests are written against the headers of vkd3d-proton on every platform.
