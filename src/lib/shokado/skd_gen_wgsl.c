@@ -906,6 +906,29 @@ static void skd_wgsl_operands(SKDWGSL* wgsl, SKDStream* stream, const SKDIRInst*
 	}
 }
 
+// Writes a constant operand in place: a texture offset must be a const-expression, which the name
+// of a let is not.
+static void skd_wgsl_operand_const(SKDWGSL* wgsl, SKDStream* stream, const SKDIRInst* inst,
+                                   SKDLength index)
+{
+	const SKDIRInst* const vector = skd_ir_operand_def(wgsl->base.function, inst, index);
+	if (!vector) {
+		skd_wgsl_operand(wgsl, stream, inst, index);
+		return;
+	}
+	SKDBool constant = skd_ir_opcode(vector) == SKD_IR_CONSTRUCT;
+	for (SKDLength i = 0; constant && i < skd_slice_length(skd_ir_operands(vector)); i++) {
+		constant = skd_ir_is_literal_at(vector, i);
+	}
+	if (!constant) {
+		skd_wgsl_fail(wgsl, "WGSL requires a constant texture offset");
+	}
+	skd_wgsl_type(wgsl, stream, skd_wgsl_operand_type(wgsl, inst, index), SKD_WGSL_STRUCT_VALUE);
+	skd_stream_print_char(stream, '(');
+	skd_wgsl_operands(wgsl, stream, vector);
+	skd_stream_print_char(stream, ')');
+}
+
 static void skd_wgsl_constant(SKDWGSL* wgsl, SKDStream* stream, const SKDType* type,
                               const SKDUint64* data, SKDLength* offset)
 {
@@ -1500,7 +1523,8 @@ static void skd_wgsl_sample(SKDWGSL* wgsl, SKDStream* stream, const SKDIRInst* i
 	const SKDType* const image = skd_wgsl_type_of(wgsl, tex);
 	const SKDType* const result = skd_wgsl_type_of(wgsl, skd_ir_result(inst));
 	const SKDBool is_depth = skd_wgsl_image_is_compared(wgsl, tex);
-	const SKDBool wrap_vec4 = (compared || is_depth) && result->kind == SKD_TYPE_KIND_VECTOR;
+	const SKDBool wrap_vec4 = (compared || is_depth) && uncompared != SKD_IR_GATHER
+	                       && result->kind == SKD_TYPE_KIND_VECTOR;
 	if ((bits & SKD_IR_IMAGE_CLAMP) != 0) {
 		skd_wgsl_fail(wgsl, "WGSL does not support LOD clamp on texture sampling");
 	}
@@ -1563,7 +1587,7 @@ static void skd_wgsl_sample(SKDWGSL* wgsl, SKDStream* stream, const SKDIRInst* i
 	}
 	if (offset_i < count) {
 		skd_stream_print(stream, SKD_STRING(", "));
-		skd_wgsl_operand(wgsl, stream, inst, offset_i);
+		skd_wgsl_operand_const(wgsl, stream, inst, offset_i);
 	}
 	skd_stream_print_char(stream, ')');
 	if (wrap_vec4) {

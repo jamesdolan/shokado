@@ -3154,7 +3154,9 @@ fn vs_main(v: Vin) -> Vout {
 fn fs_main(v: Fin) -> Fout {
 	let c = v.tex.sample(v.uv);
 	let d = v.depth.compare(v.uv, 0.5);
-	let col = c * v.u.color * (d + v.gain);
+	let near = v.tex.gather(v.uv, .R, Offset { i32x2 { -1, 1 } });
+	let lit = v.depth.gather(v.uv, 0.5);
+	let col = c * v.u.color * (d + v.gain) + near * lit;
 	return { col };
 }
 
@@ -3186,7 +3188,7 @@ fn cs_main(g: Cin) with (t: std::Dispatch) {
 	suite = link('wgsl_suite.linked', work('wgsl_suite.sbc'))
 	for entry, checks in (
 		('vs_main', ('@vertex', 'array<', 'mat2x2<f32>(')),
-		('fs_main', ('@fragment', 'texture_depth_2d', 'sampler_comparison', 'textureSampleCompare(')),
+		('fs_main', ('@fragment', 'texture_depth_2d', 'sampler_comparison', 'textureSampleCompare(', ', vec2<i32>(-1i, 1i))', '= textureGatherCompare(')),
 		('cs_main', ('@compute', 'enable f16;', 'atomic<u32>', 'atomicAdd(', 'atomicLoad(', 'atomicStore(', 'atomicCompareExchangeWeak(', 'texture_storage_2d<rgba16float, write>')),
 	):
 		for opt in RAW_AND_OPT:
