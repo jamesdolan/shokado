@@ -171,6 +171,24 @@ def dxc_dump(path):
 	return run([dxc_tool('dxc'), '-dumpbin', path]).out if dxc_tool('dxc') else None
 
 
+# On macOS, Apple's disassembler must read the library and a compute shader must compile to the machine
+# code of an Apple GPU. The tools are in the Metal toolchain of Xcode, which is required there.
+def air(out, *args):
+	skd_llc('--target=air', *args, '-o', out)
+	if sys.platform != 'darwin':
+		return out
+	module = run(['xcrun', 'metal-objdump', '--metallib', '--disassemble', out]).text
+	if re.search(r'^!air\.kernel ', module, re.M):
+		kernel = re.search(r' -- (.*):$', module, re.M)[1]
+		pipeline = out.with_suffix('.mtlp-json')
+		pipeline.write_text(json.dumps({
+			'libraries': {'paths': [{'label': 'lib', 'path': str(out)}]},
+			'pipelines': {'compute_pipelines': [{'compute_function': 'alias:lib#' + kernel}]}}))
+		run(['xcrun', 'metal-tt', '-arch', 'applegpu_g15g', '-platform_version', 'macos', '26.0',
+			'26.0', pipeline, '-o', out.with_suffix('.gpu')])
+	return out
+
+
 def llvm():
 	return found('llvm-dis') and found('llvm-as')
 
@@ -185,7 +203,7 @@ def metallib(*args):
 
 
 def air_module(out, entry, *args):
-	skd_llc('--target=air', '--entry=' + entry, *args, '-o', out)
+	air(out, '--entry=' + entry, *args)
 	metallib('extract', out, out.with_suffix(''))
 	return run(['llvm-dis', '-o', '-', out.with_suffix('') / (entry + '.bc')]).text
 
@@ -1509,7 +1527,7 @@ def atomics_air():
 						NULL, error=r'the AIR target does not have')
 					continue
 				out = work('atomic.%s.%s.metallib' % (env, name))
-				skd_llc('--target=air', '--env=' + env, '--entry=' + name, sbc, '-o', out)
+				air(out, '--env=' + env, '--entry=' + name, sbc)
 				expect(metallib('dump', out)).lacks(r'WRONG')
 				if llvm():
 					metallib('extract', out, work('air') / env)
@@ -1757,7 +1775,7 @@ def layouts():
 	for entry in ('std140', 'std430', 'scalar', 'across', 'bare', 'stored'):
 		spirv(work('layouts.spv'), 'vulkan1.0', '--vk-scalar-block-layout', '--entry=' + entry, sbc,
 			checks=['--scalar-block-layout'])
-		skd_llc('--target=air', '--entry=' + entry, sbc, '-o', work('layouts.air'))
+		air(work('layouts.air'), '--entry=' + entry, sbc)
 	for entry in ('std140', 'std430', 'scalar', 'bare', 'stored'):
 		dxil(work('layouts.dxil'), '--entry=' + entry, sbc)
 	skd_llc('--target=spirv', '--env=vulkan1.0', '--vk-uniform-buffer-standard-layout',
@@ -1925,7 +1943,7 @@ def joins():
 		dxil(work('joins.%s.dxil' % entry), '--entry=' + entry, sbc)
 		if entry not in heaped:
 			out = work('joins.%s.metallib' % entry)
-			skd_llc('--target=air', '--entry=' + entry, sbc, '-o', out)
+			air(out, '--entry=' + entry, sbc)
 			expect(metallib('dump', out)).lacks(r'WRONG')
 
 	for opt in RAW_AND_OPT:
@@ -1971,8 +1989,8 @@ def air_entries():
 	def check(case, name):
 		raw = work('raw.%s.metallib' % name)
 		opt = work('%s.metallib' % name)
-		skd_llc('--target=air', '--entry=' + name, compile(case, name='raw'), '-o', raw)
-		skd_llc('--target=air', '--entry=' + name, compile(case, '--opt', name='opt'), '-o', opt)
+		air(raw, '--entry=' + name, compile(case, name='raw'))
+		air(opt, '--entry=' + name, compile(case, '--opt', name='opt'))
 		through = skd_llc('-', '--target=air', '--entry=' + name, '-o', '-', stdin=piped(case)).out
 		expect.same(opt.read_bytes(), through, 'AIR through the tools')
 		expect(metallib('dump', opt)).lacks(r'WRONG')
@@ -2010,7 +2028,7 @@ def clip_distances():
 		sbc = compile('vertex-clip', *opt, name='clip')
 		for name in ('cover', 'paint'):
 			dxil(work('clip.%s.dxil' % name), '--entry=' + name, sbc)
-		skd_llc('--target=air', '--entry=paint', sbc, '-o', work('clip.metallib'))
+		air(work('clip.metallib'), '--entry=paint', sbc)
 		expect.says(skd_llc, '--target=air', '--entry=cover', sbc, '-o', NULL,
 			error=r"Metal has no 'cull_distance'")
 
@@ -2082,7 +2100,7 @@ def air_environments():
 
 	def check(env, triple, code):
 		out = work(env + '.metallib')
-		skd_llc('--target=air', '--env=' + env, '--entry=project', compiled(), '-o', out)
+		air(out, '--env=' + env, '--entry=project', compiled())
 		expect(metallib('dump', out)).has('os %s ' % code)
 		if found('llvm-dis'):
 			metallib('extract', out, work('air'))
@@ -2282,8 +2300,7 @@ def linked_builtins():
 					spirv(work(name + '.spv'), env, *extra, '--entry=' + name, program,
 						checks=['--allow-vulkan-32-bit-bitwise'] if extra else [])
 			for env in ('macos13', 'macos14', 'macos26'):
-				skd_llc('--target=air', '--env=' + env, '--entry=' + name, program, '-o',
-					work(name + '.metallib'))
+				air(work(name + '.metallib'), '--env=' + env, '--entry=' + name, program)
 			skd_llc('--target=dxil', '--entry=' + name, program, '-o', work(name + '.dxil'))
 
 	yield from parts(check, LINKED_ENTRIES)
@@ -2485,7 +2502,7 @@ def image_formats():
 	# AIR and DXIL accept formatted and unformatted images, and all targets reject non-r32 atomics.
 	for entry in ('core', 'extended', 'unformatted'):
 		dxil(work('fmt-%s.dxil' % entry), '--entry=' + entry, sbc)
-		skd_llc('--target=air', '--entry=' + entry, sbc, '-o', work('fmt-%s.metallib' % entry))
+		air(work('fmt-%s.metallib' % entry), '--entry=' + entry, sbc)
 	for target in ('glsl', 'spirv', 'air', 'dxil'):
 		expect(skd_llc('--target=' + target, '--entry=bad_atomic', sbc, fails=True).err).has(
 			r"image atomics cannot use format 'rgba32ui'")
