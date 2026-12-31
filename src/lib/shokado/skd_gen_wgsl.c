@@ -13,6 +13,7 @@ typedef struct SKDWGSLFrame       SKDWGSLFrame;
 typedef struct SKDWGSLStructKey   SKDWGSLStructKey;
 typedef struct SKDWGSLAtomicField SKDWGSLAtomicField;
 typedef struct SKDWGSLWrapKey     SKDWGSLWrapKey;
+typedef struct SKDWGSLInline      SKDWGSLInline;
 typedef struct SKDWGSL            SKDWGSL;
 
 enum SKDWGSLIndexKind {
@@ -96,6 +97,7 @@ struct SKDWGSL {
 	SKDMap(SKDString, SKDUint64) prefixes;
 	SKDSet(SKDString)            reserved;
 	SKDTable                     global_map;
+	const SKDIRInst**            inlined;
 	SKDUint32*                   stamps;
 	SKDLength*                   places;
 	SKDUint32                    stamp;
@@ -874,12 +876,22 @@ static void skd_wgsl_literal(SKDWGSL* wgsl, SKDStream* stream, const SKDType* ty
 	}
 }
 
+static void skd_wgsl_expression(SKDWGSL* wgsl, SKDStream* stream, const SKDIRInst* inst);
+
 static void skd_wgsl_value(SKDWGSL* wgsl, SKDStream* stream, const SKDType* type,
                            SKDIROperand operand)
 {
 	if (operand.literal) {
 		skd_wgsl_literal(wgsl, stream, type, skd_ir_literal_imm(type, operand));
 		return;
+	}
+	if (wgsl->inlined && operand.word < skd_slice_length(wgsl->base.function->values)) {
+		const SKDIRInst* const def = wgsl->inlined[operand.word];
+		if (def) {
+			skd_wgsl_touch_type(wgsl, skd_wgsl_type_of(wgsl, operand.word));
+			skd_wgsl_expression(wgsl, stream, def);
+			return;
+		}
 	}
 	skd_fmt(stream, "r{}", operand.word);
 }
@@ -2699,6 +2711,10 @@ static void skd_wgsl_statement(SKDWGSL* wgsl, SKDStream* stream, const SKDWGSLFr
 			skd_wgsl_atomic(wgsl, stream, frame, inst);
 		} else if (!result) {
 			skd_wgsl_fail(wgsl, "WGSL target does not support '{}'", SKD_IR_OPCODES[opcode].name);
+		} else if (wgsl->inlined && result < skd_slice_length(frame->function->values)
+		        && wgsl->inlined[result] == inst)
+		{
+			break;
 		} else {
 			const SKDBool dyn_array = opcode == SKD_IR_EXTRACT
 			                       && skd_wgsl_operand_type(wgsl, inst, 0)->kind == SKD_TYPE_KIND_ARRAY
@@ -2720,6 +2736,313 @@ static void skd_wgsl_statement(SKDWGSL* wgsl, SKDStream* stream, const SKDWGSLFr
 	}
 }
 
+struct SKDWGSLInline {
+	SKDWGSL*            wgsl;
+	const SKDWGSLFrame* frame;
+	SKDLength           count;
+	SKDUint32           live_outputs;
+	SKDUint32*          uses;
+	const SKDIRBlock**  def_block;
+	const SKDIRBlock**  use_block;
+	SKDUint32*          def_epoch;
+	SKDUint32*          use_epoch;
+	SKDUint16*          expr_depth;
+	SKDUint16*          expr_nodes;
+	SKDBool*            has_load;
+};
+
+static SKDBool skd_wgsl_can_inline(SKDWGSL* wgsl, const SKDIRFunction* fn, const SKDIRInst* inst) {
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	if (SKD_IR_OPCODES[opcode].effect != SKD_IR_EFFECT_PURE) {
+		return false;
+	}
+	if (skd_ir_result_count(wgsl->base.module, fn, inst) != 1) {
+		return false;
+	}
+	const SKDIRValue result = skd_ir_result(inst);
+	if (result == SKD_IR_VALUE_NONE) {
+		return false;
+	}
+	const SKDType* const res_type = skd_wgsl_type_of(wgsl, result);
+	if (res_type->kind == SKD_TYPE_KIND_REF || res_type->kind == SKD_TYPE_KIND_IMAGE
+	 || res_type->kind == SKD_TYPE_KIND_TUPLE)
+	{
+		return false;
+	}
+	switch (opcode) {
+	case SKD_IR_IADD: case SKD_IR_FADD:
+	case SKD_IR_ISUB: case SKD_IR_FSUB:
+	case SKD_IR_IMUL: case SKD_IR_FMUL:
+	case SKD_IR_IDIV: case SKD_IR_UDIV: case SKD_IR_FDIV:
+	case SKD_IR_IREM: case SKD_IR_UREM: case SKD_IR_FREM:
+	case SKD_IR_BAND: case SKD_IR_BOR: case SKD_IR_BXOR:
+	case SKD_IR_ISHL: case SKD_IR_ISHR: case SKD_IR_USHR:
+	case SKD_IR_INEG: case SKD_IR_FNEG: case SKD_IR_BNOT: case SKD_IR_LNOT:
+	case SKD_IR_LAND: case SKD_IR_LOR:
+	case SKD_IR_IEQ: case SKD_IR_FEQ: case SKD_IR_BEQ:
+	case SKD_IR_INE: case SKD_IR_FNE: case SKD_IR_BNE:
+	case SKD_IR_ILT: case SKD_IR_ULT: case SKD_IR_FLT:
+	case SKD_IR_ILEQ: case SKD_IR_ULEQ: case SKD_IR_FLEQ:
+	case SKD_IR_IGT: case SKD_IR_UGT: case SKD_IR_FGT:
+	case SKD_IR_IGEQ: case SKD_IR_UGEQ: case SKD_IR_FGEQ:
+	case SKD_IR_SELECT: case SKD_IR_FCANONICALIZE:
+	case SKD_IR_CONVERT: case SKD_IR_BITCAST: case SKD_IR_CONSTRUCT:
+	case SKD_IR_SHUFFLE: case SKD_IR_LOAD: case SKD_IR_INPUT:
+	case SKD_IR_ISNAN: case SKD_IR_ISINF:
+	case SKD_IR_IMIN: case SKD_IR_UMIN: case SKD_IR_FMIN:
+	case SKD_IR_IMAX: case SKD_IR_UMAX: case SKD_IR_FMAX:
+	case SKD_IR_FABS: case SKD_IR_IABS: case SKD_IR_FSIGN: case SKD_IR_ISIGN:
+	case SKD_IR_FFLOOR: case SKD_IR_FTRUNC: case SKD_IR_FROUND:
+	case SKD_IR_FCEIL: case SKD_IR_FFRACT: case SKD_IR_FMA:
+	case SKD_IR_FRADIANS: case SKD_IR_FDEGREES:
+	case SKD_IR_FSIN: case SKD_IR_FCOS: case SKD_IR_FTAN:
+	case SKD_IR_FASIN: case SKD_IR_FACOS: case SKD_IR_FATAN: case SKD_IR_FATAN2:
+	case SKD_IR_FSINH: case SKD_IR_FCOSH: case SKD_IR_FTANH:
+	case SKD_IR_FASINH: case SKD_IR_FACOSH: case SKD_IR_FATANH:
+	case SKD_IR_FPOW: case SKD_IR_FEXP: case SKD_IR_FLOG:
+	case SKD_IR_FEXP2: case SKD_IR_FLOG2: case SKD_IR_FSQRT: case SKD_IR_FRSQRT:
+	case SKD_IR_FCLAMP: case SKD_IR_UCLAMP: case SKD_IR_ICLAMP: case SKD_IR_FSATURATE:
+	case SKD_IR_FMIX: case SKD_IR_FSTEP: case SKD_IR_FSMOOTHSTEP: case SKD_IR_FLDEXP:
+	case SKD_IR_FLENGTH: case SKD_IR_FDIST: case SKD_IR_FNORMALIZE:
+	case SKD_IR_FFACEFORWARD: case SKD_IR_FREFLECT: case SKD_IR_FREFRACT:
+	case SKD_IR_FDOT: case SKD_IR_FCROSS:
+	case SKD_IR_MFDET: case SKD_IR_MTRANSPOSE: case SKD_IR_MFMUL:
+	case SKD_IR_ANY: case SKD_IR_ALL:
+	case SKD_IR_BCOUNT: case SKD_IR_BREV: case SKD_IR_ICLZ: case SKD_IR_ICTZ:
+	case SKD_IR_ILSB: case SKD_IR_IMSB: case SKD_IR_UMSB:
+	case SKD_IR_BFI: case SKD_IR_IBFE: case SKD_IR_UBFE:
+	case SKD_IR_PACKSNORM4X8: case SKD_IR_PACKUNORM4X8:
+	case SKD_IR_PACKSNORM2X16: case SKD_IR_PACKUNORM2X16: case SKD_IR_PACKHALF2X16:
+	case SKD_IR_UNPACKSNORM4X8: case SKD_IR_UNPACKUNORM4X8:
+	case SKD_IR_UNPACKSNORM2X16: case SKD_IR_UNPACKUNORM2X16: case SKD_IR_UNPACKHALF2X16:
+	case SKD_IR_QUERYSIZE: case SKD_IR_QUERYLEVELS: case SKD_IR_QUERYSAMPLES:
+		return true;
+	case SKD_IR_EXTRACT:
+		return skd_wgsl_operand_type(wgsl, inst, 0)->kind != SKD_TYPE_KIND_ARRAY
+		    || skd_ir_is_literal_at(inst, skd_slice_length(skd_ir_operands(inst)) - 1);
+	default:
+		return false;
+	}
+}
+
+static void skd_wgsl_pin_operand(SKDWGSLInline* inl, const SKDIRInst* inst, SKDLength op_index) {
+	const SKDIROpcode opcode = skd_ir_opcode(inst);
+	const SKDIRValues operands = skd_ir_operands(inst);
+	if (op_index < skd_slice_length(operands) && !skd_ir_is_literal_at(inst, op_index)
+	 && !skd_ir_is_fixed(opcode, op_index))
+	{
+		const SKDIRValue v = skd_slice_load(operands, op_index);
+		if (v < inl->count) {
+			inl->uses[v] = 2;
+		}
+	}
+}
+
+static void skd_wgsl_scan_uses(SKDWGSLInline* inl, const SKDIRBlock* block) {
+	SKDWGSL* const wgsl = inl->wgsl;
+	const SKDIRFunction* const fn = inl->frame->function;
+	for (; block; block = skd_ir_next(fn, block)) {
+		SKDUint32 epoch = 1;
+		for skd_slice_each(const SKDIRSlot, slot, block->insts) {
+			const SKDIRInst* const inst = slot->inst;
+			const SKDIROpcode opcode = skd_ir_opcode(inst);
+			const SKDIRValues operands = skd_ir_operands(inst);
+			const SKDLength n_ops = skd_slice_length(operands);
+			const SKDIRValue res = skd_ir_result(inst);
+			const SKDUint32 n_res = skd_ir_result_count(wgsl->base.module, fn, inst);
+			if (opcode == SKD_IR_CALL) {
+				epoch++;
+			}
+			for (SKDUint32 r = 0; r < n_res; r++) {
+				if (res + r < inl->count) {
+					inl->def_block[res + r] = block;
+					inl->def_epoch[res + r] = epoch;
+				}
+			}
+			for (SKDLength k = 0; k < n_ops; k++) {
+				if (!skd_ir_is_literal_at(inst, k) && !skd_ir_is_fixed(opcode, k)) {
+					const SKDIRValue v = skd_slice_load(operands, k);
+					if (v < inl->count) {
+						if (inl->uses[v] < 2) {
+							inl->uses[v]++;
+						}
+						inl->use_block[v] = block;
+						inl->use_epoch[v] = epoch;
+					}
+				}
+			}
+			switch (opcode) {
+			case SKD_IR_PHI:
+				for (SKDLength k = 0; k < n_ops; k++) {
+					skd_wgsl_pin_operand(inl, inst, k);
+				}
+				break;
+			case SKD_IR_ACCESS:
+				if (n_ops > 0) {
+					skd_wgsl_pin_operand(inl, inst, 0);
+					skd_wgsl_pin_operand(inl, inst, n_ops - 1);
+				}
+				break;
+			case SKD_IR_EXTRACT:
+				skd_wgsl_pin_operand(inl, inst, 1);
+				break;
+			case SKD_IR_INSERT:
+				skd_wgsl_pin_operand(inl, inst, 2);
+				break;
+			case SKD_IR_STORE:
+				skd_wgsl_pin_operand(inl, inst, 0);
+				break;
+			case SKD_IR_CALL: {
+				const SKDUint32 callee_id = skd_ir_index(inst, 0);
+				const SKDIRFunction* const callee =
+					skd_slice_load(wgsl->base.module->functions, callee_id);
+				const SKDTypes params = skd_type_params(callee->symbol.type);
+				for skd_slice_enumerate(p, params) {
+					const SKDType* const pt = skd_slice_load(params, p);
+					if (pt->kind == SKD_TYPE_KIND_REF || pt->kind == SKD_TYPE_KIND_IMAGE) {
+						skd_wgsl_pin_operand(inl, inst, p + 1);
+					}
+				}
+				break;
+			}
+			case SKD_IR_SAMPLE: case SKD_IR_SAMPLELOD: case SKD_IR_GATHER:
+			case SKD_IR_SAMPLECMP: case SKD_IR_SAMPLECMPLOD: case SKD_IR_GATHERCMP:
+			case SKD_IR_IMGLOAD: case SKD_IR_IMGSTORE: {
+				skd_wgsl_pin_operand(inl, inst, 0);
+				const SKDType* const img = skd_wgsl_type_of(wgsl, skd_ir_index(inst, 0));
+				if (img->kind == SKD_TYPE_KIND_IMAGE
+				 && skd_type_is_layered(skd_type_as_image(img)))
+				{
+					skd_wgsl_pin_operand(inl, inst, 1);
+				}
+				break;
+			}
+			case SKD_IR_QUERYSIZE: case SKD_IR_QUERYLEVELS: case SKD_IR_QUERYSAMPLES:
+				skd_wgsl_pin_operand(inl, inst, 0);
+				break;
+			case SKD_IR_ISNAN: case SKD_IR_ISINF: {
+				const SKDType* const src = skd_wgsl_operand_type(wgsl, inst, 1);
+				if (src->kind == SKD_TYPE_KIND_VECTOR && skd_type_scalar_of(src).bits == 16) {
+					skd_wgsl_pin_operand(inl, inst, 1);
+				}
+				break;
+			}
+			case SKD_IR_LAND: case SKD_IR_LOR:
+			case SKD_IR_IMULE: case SKD_IR_UMULE:
+				if (res < inl->count
+				 && skd_wgsl_type_of(wgsl, res)->kind == SKD_TYPE_KIND_VECTOR)
+				{
+					skd_wgsl_pin_operand(inl, inst, 0);
+					skd_wgsl_pin_operand(inl, inst, 1);
+				}
+				break;
+			case SKD_IR_RETURN:
+				if (inl->frame->main && inl->live_outputs > 1) {
+					skd_wgsl_pin_operand(inl, inst, 0);
+				}
+				break;
+			default:
+				if (skd_ir_is_atomic(opcode)) {
+					skd_wgsl_pin_operand(inl, inst, 0);
+				}
+				break;
+			}
+			if (SKD_IR_OPCODES[opcode].effect != SKD_IR_EFFECT_PURE) {
+				epoch++;
+			}
+			for (SKDUint32 m = skd_ir_opcode_blocks(opcode), j = 0; j < m; j++) {
+				skd_wgsl_scan_uses(inl, skd_ir_block(fn, inst, j));
+			}
+		}
+	}
+}
+
+static void skd_wgsl_mark_inlined(SKDWGSLInline* inl, const SKDIRBlock* block) {
+	SKDWGSL* const wgsl = inl->wgsl;
+	const SKDIRFunction* const fn = inl->frame->function;
+	for (; block; block = skd_ir_next(fn, block)) {
+		for skd_slice_each(const SKDIRSlot, slot, block->insts) {
+			const SKDIRInst* const inst = slot->inst;
+			const SKDIROpcode opcode = skd_ir_opcode(inst);
+			if (skd_wgsl_can_inline(wgsl, fn, inst)) {
+				const SKDIRValue v = skd_ir_result(inst);
+				if (v < inl->count && inl->uses[v] == 1
+				 && inl->def_block[v] == inl->use_block[v])
+				{
+					const SKDIRValues operands = skd_ir_operands(inst);
+					SKDUint32 max_d = 0;
+					SKDUint32 total_n = 1;
+					SKDBool load = opcode == SKD_IR_LOAD;
+					for skd_slice_enumerate(k, operands) {
+						if (!skd_ir_is_literal_at(inst, k) && !skd_ir_is_fixed(opcode, k)) {
+							const SKDIRValue op = skd_slice_load(operands, k);
+							if (op < inl->count && wgsl->inlined[op]) {
+								if (inl->expr_depth[op] > max_d) {
+									max_d = inl->expr_depth[op];
+								}
+								total_n += inl->expr_nodes[op];
+								load = load || inl->has_load[op];
+							}
+						}
+					}
+					if ((!load || inl->def_epoch[v] == inl->use_epoch[v])
+					 && max_d + 1 <= 24 && total_n <= 64)
+					{
+						wgsl->inlined[v] = inst;
+						inl->expr_depth[v] = (SKDUint16)(max_d + 1);
+						inl->expr_nodes[v] = (SKDUint16)total_n;
+						inl->has_load[v] = load;
+					}
+				}
+			}
+			for (SKDUint32 m = skd_ir_opcode_blocks(opcode), j = 0; j < m; j++) {
+				skd_wgsl_mark_inlined(inl, skd_ir_block(fn, inst, j));
+			}
+		}
+	}
+}
+
+static void skd_wgsl_analyze_inlining(SKDWGSL* wgsl, SKDArena* scratch, const SKDWGSLFrame* frame,
+                                      SKDLength count)
+{
+	SKDContext* const ctx = wgsl->base.ctx;
+	const SKDIRFunction* const fn = frame->function;
+	if (count == 0) {
+		wgsl->inlined = SKD_NULLPTR;
+		return;
+	}
+	wgsl->inlined = SKD_ALLOC_ARRAY(ctx, &scratch->allocator, const SKDIRInst*, count, true);
+	SKDUint32 live_outputs = 0;
+	if (frame->main) {
+		for skd_slice_enumerate(i, fn->outputs) {
+			const SKDIRBinding b = skd_slice_load(fn->outputs, i);
+			if (b.kind == SKD_IR_BIND_BUILTIN
+			 && (b.number == SKD_IR_BUILTIN_POINTSIZE || b.number == SKD_IR_BUILTIN_CULLDISTANCE
+			  || b.number == SKD_IR_BUILTIN_VIEWPORTID || b.number == SKD_IR_BUILTIN_LAYER))
+			{
+				continue;
+			}
+			live_outputs++;
+		}
+	}
+	SKDWGSLInline inl = {
+		wgsl,
+		frame,
+		count,
+		live_outputs,
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint32, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, const SKDIRBlock*, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, const SKDIRBlock*, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint32, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint32, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint16, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint16, count, true),
+		SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDBool, count, true)
+	};
+	skd_wgsl_scan_uses(&inl, skd_ir_body(fn));
+	skd_wgsl_mark_inlined(&inl, skd_ir_body(fn));
+}
+
 static void skd_wgsl_block(SKDWGSL* wgsl, SKDStream* stream, const SKDWGSLFrame* frame,
                            const SKDIRBlock* block)
 {
@@ -2737,7 +3060,9 @@ static void skd_wgsl_emit_body(SKDWGSL* wgsl, SKDStream* stream, const SKDWGSLFr
 	wgsl->base.function = frame->function;
 	wgsl->stamps = SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDUint32, count, true);
 	wgsl->places = SKD_ALLOC_ARRAY(ctx, &scratch->allocator, SKDLength, count, true);
+	skd_wgsl_analyze_inlining(wgsl, scratch, frame, count);
 	skd_wgsl_block(wgsl, stream, frame, skd_ir_body(frame->function));
+	wgsl->inlined = SKD_NULLPTR;
 	skd_release_scratch(ctx, scratch);
 }
 
