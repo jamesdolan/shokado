@@ -657,7 +657,7 @@ static void skd_lower_arith_inverse(SKDLower* arith) {
 // Native for: SPIR-V with VK_KHR_maintenance8, DXIL, AIR. Lowered for: GLSL, other SPIR-V
 // irem a, b -> a - b * (a / b)
 //
-// Native for: Vulkan SPIR-V, DXIL, AIR. Lowered for: GLSL, OpenGL SPIR-V, whose OpFRem has no
+// Native for: Vulkan SPIR-V, AIR. Lowered for: GLSL, OpenGL SPIR-V, DXIL, whose frem has no
 // precision
 // frem a, b -> a - b * trunc (a / b)
 // Native for: GLSL, SPIR-V. Lowered for: DXIL, AIR, VM
