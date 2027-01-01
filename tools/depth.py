@@ -273,9 +273,10 @@ def limit(kib):
 	# Windows has no RLIMIT_STACK / preexec_fn; Windows binaries use their link-time /STACK reserve.
 	if not kib or os.name == 'nt':
 		return None
+	import resource
+	_, hard = resource.getrlimit(resource.RLIMIT_STACK)
 	def set():
-		import resource
-		resource.setrlimit(resource.RLIMIT_STACK, (kib << 10, resource.RLIM_INFINITY))
+		resource.setrlimit(resource.RLIMIT_STACK, (kib << 10, hard))
 	return set
 
 
