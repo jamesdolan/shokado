@@ -63,6 +63,7 @@ jobs:
         run: |
           echo "$HOME/vulkan-sdk/bin" >> "$GITHUB_PATH"
           echo "CFLAGS=-isystem $HOME/vulkan-sdk/include" >> "$GITHUB_ENV"
+          echo "VK_LAYER_PATH=$HOME/vulkan-sdk/share/vulkan/explicit_layer.d" >> "$GITHUB_ENV"
       # Tests whose tool is missing pass without checking anything.
       - name: Check that every validator is installed
         run: which spirv-val spirv-dis glslangValidator dxv dxc llvm-dis llvm-as
@@ -75,8 +76,14 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python3 test/run.py --keep-going gpu-vk
         if: ${{ !cancelled() }}
+      # Zink over Lavapipe exposes GL_KHR_shader_subgroup on CPU-only runners (unlike native
+      # llvmpipe OpenGL), while gpu --api gl vk stays on llvmpipe because Zink 26.2.4 lacks
+      # pack_unorm_4x8 for reals.
       - run: python3 test/run.py --keep-going gpu-gl
         if: ${{ !cancelled() }}
+        env:
+          GALLIUM_DRIVER: zink
+          LIBGL_ALWAYS_SOFTWARE: 'true'
 
   # Checks AIR with Apple's disassembler and its compiler for Apple GPUs, besides SPIR-V, GLSL, and
   # AIR as on Linux. DXIL is generated but not validated, and no shaders are run.
