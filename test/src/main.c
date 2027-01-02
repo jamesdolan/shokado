@@ -113,7 +113,7 @@ static const SKDString MAIN_MODE_NAMES[MAIN_MODES] = {
 };
 
 static const SKDString MAIN_LANGUAGES[RHI_LANGUAGE_COUNT] = {
-	SKD_STRING_INIT("glsl"), SKD_STRING_INIT("spirv"), SKD_STRING_INIT("dxil")
+	SKD_STRING_INIT("glsl"), SKD_STRING_INIT("spirv"), SKD_STRING_INIT("dxil"), SKD_STRING_INIT("air")
 };
 
 static const SKDString MAIN_PIPELINES[] = {
@@ -452,6 +452,7 @@ static RHIProgram main_program(Suite* suite, const MainDevice* device, const Mai
 		made[i].language = language;
 		made[i].entry = entry->symbol.name;
 		made[i].n_clip_distances = 0;
+		skd_memory_copy(made[i].workgroup, entry->workgroup, sizeof made[i].workgroup);
 		for skd_slice_enumerate(k, entry->outputs) {
 			const SKDIRBinding binding = skd_slice_load(entry->outputs, k);
 			const SKDBool clip = binding.kind == SKD_IR_BIND_BUILTIN

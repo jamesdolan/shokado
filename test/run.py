@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Test suite for Shokado and Bento, one function per test. Tests of the 'test' group are checked
-# with the tools of a build and need no GPU. Those of 'gpu', 'gpu-vk', 'gpu-gl', and 'gpu-dx' are
-# run on the GPU APIs through bento-test. The 'fuzz' group is libFuzzer over every mode of the
-# fuzzer. Names or patterns after the group restrict a run to the tests matching them.
+# with the tools of a build and need no GPU. Those of 'gpu', 'gpu-vk', 'gpu-gl', 'gpu-dx', and
+# 'gpu-mtl' are run on the GPU APIs through bento-test. The 'fuzz' group is libFuzzer over every
+# mode of the fuzzer. Names or patterns after the group restrict a run to the tests matching them.
 
 import argparse
 import fnmatch
@@ -25,11 +25,12 @@ NULL = os.devnull
 
 OUT = BIN = STD = WORK = None
 RELEASE = False
-APIS = ('gl', 'vk', 'dx')
+APIS = ('gl', 'vk', 'dx', 'mtl')
 # The APIs given with --api, or none to run on every API available.
 SELECTED_APIS = []
 FUZZ_SECONDS = 60
-TESTS = {'test': [], 'gpu': [], 'gpu-vk': [], 'gpu-gl': [], 'gpu-dx': [], 'fuzz': []}
+TESTS = {'test': [], 'gpu': [], 'gpu-vk': [], 'gpu-gl': [], 'gpu-dx': [], 'gpu-mtl': [],
+	'fuzz': []}
 # Commands run by the running test, each seconds and arguments.
 COMMANDS = []
 BENTO_TEST_RESULT = re.compile(r'^(ok|FAIL) +(.*) ([0-9]+)ms$')
@@ -2661,7 +2662,7 @@ def vertex_bases():
 
 @gpu
 def vertex_clip():
-	graphics('vertex-clip')
+	graphics('vertex-clip', 'gl', 'vk', 'dx')
 
 
 @gpu
@@ -3005,6 +3006,20 @@ def dx_simdgroup():
 	compute('simdgroup-rotate', 'dx', expect=ROTATE)
 	compute('simdgroup-lowered', 'dx', expect=LOWERED)
 	compute('simdgroup-ids', 'dx', expect=IDS)
+
+
+# Atomics and simdgroup operations in Metal. Metal has no atomics on floats in workgroup memory or
+# on 64-bit integers.
+@gpu('mtl')
+def mtl_atomics():
+	compute('atomics', 'mtl', expect=ATOMICS)
+
+
+@gpu('mtl')
+def mtl_simdgroup():
+	compute('simdgroup', 'mtl', expect=SIMDGROUP)
+	compute('simdgroup-rotate', 'mtl', expect=ROTATE)
+	compute('simdgroup-ids', 'mtl', expect=IDS)
 
 
 # Fuzzing. The cases, std, and images of the compiling cases are the first corpora of every mode.
