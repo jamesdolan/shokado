@@ -175,8 +175,16 @@ def dxc_dump(path):
 	return run([dxc_tool('dxc'), '-dumpbin', path]).out if dxc_tool('dxc') else None
 
 
-# On macOS, Apple's disassembler must read the library and a compute shader must compile to the machine
-# code of an Apple GPU. The tools are in the Metal toolchain of Xcode, which is required there.
+@cache
+def air_vertex():
+	out = work('cover.metallib')
+	skd_llc('--target=air', '--env=macos15', '--entry=cover', compile('gradient', '--opt'), '-o', out)
+	return out
+
+
+# On macOS, Apple's disassembler must read the library, and compute shaders plus standalone macOS
+# fragment shaders must compile to the machine code of an Apple GPU. The tools are in the Metal
+# toolchain of Xcode, which is required there.
 def air(out, *args):
 	skd_llc('--target=air', *args, '-o', out)
 	if sys.platform != 'darwin':
@@ -188,6 +196,18 @@ def air(out, *args):
 		pipeline.write_text(json.dumps({
 			'libraries': {'paths': [{'label': 'lib', 'path': str(out)}]},
 			'pipelines': {'compute_pipelines': [{'compute_function': 'alias:lib#' + kernel}]}}))
+		run(['xcrun', 'metal-tt', '-arch', 'applegpu_g15g', '-platform_version', 'macos', '26.0',
+			'26.0', pipeline, '-o', out.with_suffix('.gpu')])
+	elif (re.search(r'^!air\.fragment ', module, re.M) and 'apple-macosx' in module
+	      and not re.search(r'"user\(locn|"air\.render_target", i32 [1-9]|"air\.depth"', module)):
+		fragment = re.search(r' -- (.*):$', module, re.M)[1]
+		pipeline = out.with_suffix('.mtlp-json')
+		pipeline.write_text(json.dumps({
+			'libraries': {'paths': [{'label': 'v', 'path': str(air_vertex())},
+				{'label': 'f', 'path': str(out)}]},
+			'pipelines': {'render_pipelines': [{'vertex_function': 'alias:v#cover',
+				'fragment_function': 'alias:f#' + fragment,
+				'color_attachments': [{'pixel_format': 'RGBA8Unorm'}]}]}}))
 		run(['xcrun', 'metal-tt', '-arch', 'applegpu_g15g', '-platform_version', 'macos', '26.0',
 			'26.0', pipeline, '-o', out.with_suffix('.gpu')])
 	return out
@@ -2007,6 +2027,26 @@ def air_entries():
 	yield from parts(check, AIR_ENTRIES)
 
 
+# Compile every std overload emitted by sweep.py as raw and optimized AIR across macOS Metal
+# releases, validating with metal-objdump, metal-tt render pipelines, and LLVM when installed.
+@test
+def air_sweep():
+	def check(env, opt):
+		tag = 'opt' if opt else 'raw'
+		sbc = compile('sweep', *opt, name='sweep')
+		out = work('sweep.%s.%s.metallib' % (env, tag))
+		air(out, '--env=' + env, '--entry=calls', sbc)
+		expect(metallib('dump', out)).lacks(r'WRONG')
+		if llvm():
+			metallib('extract', out, work('air') / ('sweep-%s-%s' % (env, tag)))
+			llvm_check(work('air') / ('sweep-%s-%s' % (env, tag)) / 'calls')
+
+	yield 'sweep', sweep
+	for env in ('macos13', 'macos14', 'macos15', 'macos26'):
+		for opt in RAW_AND_OPT:
+			yield '%s %s' % (env, 'opt' if opt else 'raw'), partial(check, env, opt)
+
+
 # Every AIR entry point outside DXIL_MISSING is generated as raw and optimized DXIL too and must
 # pass dxv when it is found.
 @test
@@ -3020,6 +3060,12 @@ def mtl_simdgroup():
 	compute('simdgroup', 'mtl', expect=SIMDGROUP)
 	compute('simdgroup-rotate', 'mtl', expect=ROTATE)
 	compute('simdgroup-ids', 'mtl', expect=IDS)
+
+
+@gpu('mtl')
+def mtl_sweep():
+	sweep()
+	on_gpu('--pipeline', ('mtl',), source('sweep'))
 
 
 # Fuzzing. The cases, std, and images of the compiling cases are the first corpora of every mode.
