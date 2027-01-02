@@ -148,7 +148,8 @@ enum SKDAIROverload {
 	SKD_AIR_SIGNED,
 	SKD_AIR_SINT,
 	SKD_AIR_UINT,
-	SKD_AIR_BARE
+	SKD_AIR_BARE,
+	SKD_AIR_OVERLOAD_COUNT
 };
 
 enum SKDAIRFeature {
@@ -191,8 +192,8 @@ static const SKDUint8 SKD_AIR_THREAD_SCOPES[] = {
 
 #define SKD_AIR_SIGN(b, s, u, f) \
 	{ SKD_STRING_INIT(b), SKD_STRING_INIT(s), SKD_STRING_INIT(u), SKD_STRING_INIT(f) }
-static const SKDString SKD_AIR_SIGNS[][4] = {
-	SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN("", "", "", ""),
+static const SKDString SKD_AIR_SIGNS[SKD_AIR_OVERLOAD_COUNT][4] = {
+	SKD_AIR_SIGN("", "", "", ""), SKD_AIR_SIGN("", "", "", ""),
 	SKD_AIR_SIGN(".u", ".s", ".u", ""), SKD_AIR_SIGN(".s", ".s", ".s", ".s"),
 	SKD_AIR_SIGN(".u", ".u", ".u", ".u"), SKD_AIR_SIGN("", "", "", "")
 };
